@@ -10,10 +10,13 @@ $HubVersion = GetCurrentHubVersion $HubOrg
 ## Get latest version from the vendor site ##
 #############################################
 
-$Page = curl 'https://www.chiark.greenend.org.uk/~sgtatham/putty/latest.html' -UseBasicParsing
+# Read the installer directory on the.earth.li (the PuTTY download host) directly rather than
+# chiark.greenend.org.uk/latest.html, which intermittently refuses connections from the capture runners.
+$PuttyLatestUrl = 'https://the.earth.li/~sgtatham/putty/latest/wa64/'
+$Page = curl $PuttyLatestUrl -UseBasicParsing
 
 # Get installer link for latest version (wa64 = Windows on Arm 64-bit; *arm64* excludes the arm32 installer)
-$DownloadLink = ($Page.Links | Where-Object {$_.href -like "*arm64*.msi"})[0].href
+$DownloadLink = $PuttyLatestUrl + ($Page.Links | Where-Object {$_.href -like "*arm64*.msi"})[0].href
 
 $InstallerName = $DownloadLink.Split("/")[-1]
 
