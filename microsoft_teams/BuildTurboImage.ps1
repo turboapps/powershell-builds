@@ -112,6 +112,15 @@ New-ItemProperty -Path "HKCU:\Software\Classes\ms-teams" -Name "(Default)" -Valu
 New-ItemProperty -Path "HKCU:\Software\Classes\ms-teams" -Name "URL Protocol" -PropertyType String -Force
 New-ItemProperty -Path "HKCU:\Software\Classes\ms-teams\shell\open\command" -Name "(Default)" -Value "`"$TeamsEXE`" `"%1`"" -PropertyType String -Force
 
+# web+msteams: is declared by the Teams MSIX alongside msteams:. The
+# teams.microsoft.com join launcher uses it for "Join on the Teams app" on
+# desktop when its enableWebMsteamsProtocol flag is on; without it the button
+# does nothing.
+New-Item -Path "HKCU:\Software\Classes\web+msteams\shell\open\command" -Force
+New-ItemProperty -Path "HKCU:\Software\Classes\web+msteams" -Name "(Default)" -Value "URL:web+msteams" -PropertyType String -Force
+New-ItemProperty -Path "HKCU:\Software\Classes\web+msteams" -Name "URL Protocol" -PropertyType String -Force
+New-ItemProperty -Path "HKCU:\Software\Classes\web+msteams\shell\open\command" -Name "(Default)" -Value "`"$TeamsEXE`" `"%1`"" -PropertyType String -Force
+
 # Write this key to isolate to the container to prevent Teams lauching to a blank white window
 New-Item -Path "HKCU:\Software\Classes\TeamsURL"
 
