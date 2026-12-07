@@ -10,30 +10,17 @@ $HubVersion = GetCurrentHubVersion $HubOrg
 ## Get latest version from the vendor site ##
 #############################################
 
-# Use the headless-extractor to get the download link
-$url = "https://zoomgov.com/download/admin"
-$outputdir = "$DownloadPath\links"
-turbo config --domain=turbo.net
-turbo pull --format=json turbo/headless-extractor
-turbo run turbo/headless-extractor --isolate=merge-user --startup-file=powershell -- C:\extractor\Extract.ps1 -OutputDir $outputdir -Url $url -DOM -ExtractLinks
-
-$links = Get-Content -Path "$outputdir\links.txt"
-
-# Loop through the lines and find the first .msi link
-$DownloadLink = $null
-foreach ($link in $links) {
-    if ($link -match "ZoomInstallerFull.msi") {
-        $DownloadLink = $link
-        break
-    }
-}
+# zoomgov.com/download/admin no longer lists the ZoomInstallerFull.msi link, so use the
+# direct latest-client endpoint (it redirects to the current versioned MSI) and read the
+# version from the downloaded MSI.
+$DownloadLink = "https://zoomgov.com/client/latest/ZoomInstallerFull.msi?archType=x86"
 
 # Name of the downloaded installer file
 $InstallerName = "ZoomInstallerFull.msi"
 
 $Installer = DownloadInstaller $DownloadLink $DownloadPath $InstallerName
 
-$LatestWebVersion = $DownloadLink.Split("/")[-2]
+$LatestWebVersion = Get-MsiProductVersion "$Installer"
 $LatestWebVersion = RemoveTrailingZeros "$LatestWebVersion"
 
 WriteLog "WebVersion=$LatestWebVersion"
