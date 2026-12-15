@@ -523,8 +523,50 @@ Function BuildTurboSvmImage() {
         
 }
 
+# Returns a description of each XStudio crash during this capture job, or nothing.
+# A capture whose XStudio crashed cannot be trusted even when the build reported
+# success (a crash in "/capture stop" only warns, and a crashed child does not show
+# in the launcher's exit code), so PushImage refuses to import or push it.
+# The applab App Captures workflow sets XSTUDIO_DUMP_DIR (WER LocalDumps folder for
+# XStudio.exe) and XSTUDIO_EVIDENCE_SINCE (job start, ISO 8601). Without them (a
+# manual run) the check is skipped.
+Function Get-XStudioCrashBeforePush() {
+    if (-not $env:XSTUDIO_EVIDENCE_SINCE) { return @() }
+    try {
+        $since = [datetime]::Parse($env:XSTUDIO_EVIDENCE_SINCE, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime()
+    } catch {
+        WriteLog "XStudio crash check skipped: XSTUDIO_EVIDENCE_SINCE '$env:XSTUDIO_EVIDENCE_SINCE' is not a date."
+        return @()
+    }
+    # WER may still be writing the dump of a crash in the last moments.
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Process WerFault, WerFaultSecure -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 2
+    }
+    $found = @()
+    $dumpDirs = @($env:XSTUDIO_DUMP_DIR, (Join-Path $env:LOCALAPPDATA 'CrashDumps')) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+    foreach ($dir in $dumpDirs) {
+        Get-ChildItem -LiteralPath $dir -Filter 'XStudio*.dmp' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -ge $since } |
+            ForEach-Object { $found += "dump $($_.FullName)" }
+    }
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1026; StartTime = $since } -ErrorAction SilentlyContinue |
+        Where-Object { ($_.Id -eq 1000 -and $_.Message -match 'Faulting application name:\s*XStudio\.exe') -or
+                       ($_.Id -eq 1026 -and $_.Message -match 'Application:\s*XStudio\.exe') } |
+        ForEach-Object { $found += "event $($_.Id) at $($_.TimeCreated.ToString('o')) ($($_.ProviderName))" }
+    return $found
+}
+
 # Imports the image, and pushes to the Turbo Hub
 Function PushImage($PushVersion) {
+    $xstudioCrash = @(Get-XStudioCrashBeforePush)
+    if ($xstudioCrash.Count -gt 0) {
+        $xstudioCrash | ForEach-Object { WriteLog "XStudio crash: $_" }
+        WriteLog "Error: XStudio crashed during this capture. The image cannot be trusted; not importing or pushing it."
+        WriteLog "BuildResult=Fail"
+        Exit 1
+    }
     WriteLog "Import parameter = $Import"
     If ($Import -eq $true) {
         WriteLog "Importing image: $HubOrg`:$PushVersion"
