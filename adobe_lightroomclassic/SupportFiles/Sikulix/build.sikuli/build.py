@@ -10,9 +10,12 @@ setAutoWaitTimeout(20)
 # Launch Admin Console, login and build the CreativeCloudDesktop installer
 util.build_ccd()
 util.build_adobe_app("select-app.png","lightroom classic","LightroomClassic_x64")
-click(wait("folder-button.png",600))
 
-adobefile_path = os.path.join(os.environ['USERPROFILE'], "Downloads\\LightroomClassic_x64_en_US_WIN_64.zip")
-assert util.file_exists(adobefile_path, 600), "File not found after 5 minutes"
+# Wait for the package download itself instead of the Admin Console folder button,
+# which can take longer than a fixed image wait to appear for this app.
+downloads_path = os.path.join(os.environ['USERPROFILE'], "Downloads")
+adobefile_path = os.path.join(downloads_path, "LightroomClassic_x64_en_US_WIN_64.zip")
+assert util.file_exists(adobefile_path, 600), "File not found after 10 minutes"
+run('explorer "' + downloads_path + '"')
 wait(15)
 closeApp("Edge")
