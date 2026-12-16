@@ -1,0 +1,4 @@
+# The version check runs the Autodesk install creator, which downloads and extracts the
+# whole media (over 10 minutes): too long for a check-versions-vm shard. Queue the app and
+# let BuildTurboImage.ps1 decide on the capture VM, as before 2026-12.
+version_check: skip
