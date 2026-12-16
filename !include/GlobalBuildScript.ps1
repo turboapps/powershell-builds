@@ -108,7 +108,17 @@ Function GetHubRevisions($HubOrg,$URL) {
     # return $null and let the caller decide. Only that request is mapped -- a failure to sign
     # in is a bad hub URL or credential and must still fail loudly. Any other status (401, 5xx,
     # network) is rethrown so real outages are never mistaken for a new repo.
-    $response = Get-TurboHubRevisions -Server $URL -Credential $APIKey -Owner $repoOwner -Name $repoName
+    try {
+        $response = Get-TurboHubRevisions -Server $URL -Credential $APIKey -Owner $repoOwner -Name $repoName
+    } catch {
+        # Not a 404 (that returns $null above): the hub is down, unreachable, or refused the
+        # credential. Say so with a class, so the caller can tell an outage from an app bug;
+        # before this the exception ended the script with no BuildResult line at all.
+        WriteLog "Error: could not read the $HubOrg revisions from $URL`: $($_.Exception.Message)"
+        WriteLog "FailureClass=hub-unreachable"
+        WriteLog "BuildResult=failed"
+        Exit 1
+    }
     if ($null -eq $response) {
         WriteLog "Repo $HubOrg does not exist on $URL. Treating as a first build."
     }
@@ -211,7 +221,7 @@ Function DownloadInstaller($DownloadLink,$DownloadPath, $InstallerName) {
         WriteLog "Downloading latest installer to $DownloadPath\$InstallerName"
         WriteLog "DownloadUrl=$DownloadLink"
         wget $DownloadLink -O $DownloadPath\$InstallerName
-        Wait-ForFileExistence $DownloadPath\$InstallerName -Iterations 3600 -SleepTime 1  # Exit if file doesn't exist after 60 minutes
+        Wait-ForFileExistence $DownloadPath\$InstallerName -Iterations 3600 -SleepTime 1 -FailureClass download-timeout  # Fail if the file does not exist after 60 minutes
         $hash = (Get-FileHash "$DownloadPath\$InstallerName" -Algorithm SHA256).Hash
         WriteLog "DownloadHash=sha256:$($hash.ToLower())"
     }
@@ -250,6 +260,8 @@ Function StartTurboCapture() {
 
     if ($captureStarted -ne 0) {
         WriteLog "Failed to initialize Turbo Capture after $maxAttempts attempts."
+        WriteLog "FailureClass=capture-init"
+        WriteLog "BuildResult=Fail"
         exit 1  # Exit with a failure code
     }
 
@@ -348,17 +360,20 @@ function Compare-Versions($Version1, $Version2) {
     WriteLog "Comparing Current Turbo Hub version to Latest available version."
     If ($Version1 -eq $null -or $Version1 -eq ".0" -or $Version1 -eq "") {
          WriteLog "Failed to get Hub Version. Exiting."
+         WriteLog "FailureClass=version-check"
          WriteLog "BuildResult=failed"
          Exit 1
     }
     If ($Version2 -eq $null -or $Version2 -eq ".0" -or $Version2 -eq "") {
          WriteLog "Failed to get Web Version. Exiting."
+         WriteLog "FailureClass=version-check"
          WriteLog "BuildResult=failed"
          Exit 1
     } 
     $Comparison = Compare-VersionStrings $Version1 $Version2
     If ($null -eq $Comparison) {
          WriteLog "Could not compare Hub version '$Version1' to Web version '$Version2': both must be dotted numbers. Exiting."
+         WriteLog "FailureClass=version-check"
          WriteLog "BuildResult=failed"
          Exit 1
     }
@@ -440,7 +455,7 @@ Function StopTurboCapture() {
     $ProcessExitCode = RunProcess $XStudio "/capture stop" $True
     CheckForError "Checking process exit code:" 0 $ProcessExitCode  # Fail on turbo capture failure
     WriteLog "Waiting for .xappl file to be created..."
-    Wait-ForFileExistence $XapplPath -Iterations 7200 -SleepTime 1  # Exit if file doesn't exist after 120 minutes
+    Wait-ForFileExistence $XapplPath -Iterations 7200 -SleepTime 1 -FailureClass capture-stop  # Fail if the file does not exist after 120 minutes
     WriteLog "Waiting for Turbo Capture to finalize..."
     DO {         
         $XStudioRunning = CheckRunningProcess "xstudio"
@@ -516,9 +531,9 @@ Function BuildTurboSvmImage() {
 
     WriteLog "Building Turbo SVM Image."
     $ProcessExitCode = RunProcess $XStudio "$FinalXapplPath /o $SVM /l `"$TurboLicense`"" $True
-    CheckForError "Checking process exit code:" 0 $ProcessExitCode $True # Fail on turbo capture failure
+    CheckForError "Checking process exit code:" 0 $ProcessExitCode $True build # Fail on the svm build
     WriteLog "Waiting for .svm file to be created..."
-    Wait-ForFileExistence $SVM -Iterations 3600 -SleepTime 1   # Exit if file doesn't exist after 60 minutes
+    Wait-ForFileExistence $SVM -Iterations 3600 -SleepTime 1 -FailureClass build  # Fail if the file does not exist after 60 minutes
     WriteLog "BuildResult=Success"
         
 }
@@ -564,6 +579,7 @@ Function PushImage($PushVersion) {
     if ($xstudioCrash.Count -gt 0) {
         $xstudioCrash | ForEach-Object { WriteLog "XStudio crash: $_" }
         WriteLog "Error: XStudio crashed during this capture. The image cannot be trusted; not importing or pushing it."
+        WriteLog "FailureClass=xstudio-crash"
         WriteLog "BuildResult=Fail"
         Exit 1
     }
@@ -573,7 +589,7 @@ Function PushImage($PushVersion) {
         WriteLog "Push URL parameter = $PushURL"
         WriteLog "ApiKey parameter = $(if ($ApiKey) { '(set)' } else { '(not set)' })"
         $ProcessExitCode = RunProcess $Turbo "import svm $SVM --overwrite --name=$HubOrg`:$PushVersion" $True
-        CheckForError "Checking process exit code:" 0 $ProcessExitCode $True # Fail on turbo import failure
+        CheckForError "Checking process exit code:" 0 $ProcessExitCode $True import # Fail on turbo import failure
        # $ProcessExitCode = RunProcess $Turbo "check $HubOrg" $True
        # CheckForError "Checking process exit code:" 0 $ProcessExitCode $True # Fail on turbo check failure
 
@@ -581,10 +597,10 @@ Function PushImage($PushVersion) {
             WriteLog "Pushing image to Turbo Server: $PushURL"
             # Not through RunProcess, which logs the command line - and the credential with it.
             if (-not (Connect-TurboServer -Server $PushURL -Credential $ApiKey -Turbo $Turbo)) {
-                CheckForError "Signing in to $PushURL" 0 1 $True # Fail on turbo config/login failure
+                CheckForError "Signing in to $PushURL" 0 1 $True hub-signin # Fail on turbo config/login failure
             }
             $ProcessExitCode = RunProcess $Turbo "push $HubOrg`:$PushVersion $HubOrg`:$PushVersion" $True
-            CheckForError "Checking process exit code:" 0 $ProcessExitCode $True # Fail on turbo login failure
+            CheckForError "Checking process exit code:" 0 $ProcessExitCode $True push # Fail on turbo push failure
             WriteLog "PushResult=Success"
         }
     } else {
@@ -593,12 +609,16 @@ Function PushImage($PushVersion) {
 }
 
 
-# Wait for the provided file to exist and exit if not created in a certain time interval
+# Wait for the provided file to exist; fail the build if it is not there after Iterations * SleepTime
+# seconds. FailureClass names what the file stands for (download-timeout, capture-stop, build; an
+# app script's own wait gets file-timeout). Before 2026-12 a timeout here exited with code 0 and no
+# BuildResult line, so a 60 minute download that never arrived left the job looking green.
 function Wait-ForFileExistence {
   param (
     [string]$FileExPath,
     [int]$Iterations,
-    [int]$SleepTime
+    [int]$SleepTime,
+    [string]$FailureClass = 'file-timeout'
   )
   for ($i = 0; $i -lt $Iterations; $i++) {
     if (Test-Path $FileExPath) {
@@ -607,8 +627,10 @@ function Wait-ForFileExistence {
     }
     Start-Sleep -Seconds $SleepTime
   }
-  WriteLog "File does not exist after $Iterations iterations: $FileExPath - Exiting."
-  Exit
+  WriteLog "Error: file does not exist after $Iterations iterations: $FileExPath - Exiting."
+  WriteLog "FailureClass=$FailureClass"
+  WriteLog "BuildResult=Fail"
+  Exit 1
 }
 
 # RunProcess - start process
@@ -635,7 +657,16 @@ Function RunProcess([String]$EXEPath,[String]$arguments,[Bool]$ShouldWait) {
 # CheckForError - prints message, result, and expected value.
 # Continues script if result = expected value OR $ShouldTerminate = false.
 # Stops script with error if result != expected value AND $ShouldTerminate = true.
-Function CheckForError($ErrMessage, $ExpectedValue, $ResultValue, $ShouldTerminate) {
+#
+# FailureClass (optional, fifth argument) names the kind of failure on a terminating error, logged
+# as a "FailureClass=<class>" line just before "BuildResult=Fail". The applab capture pipeline reads
+# that line to tell an infrastructure fault from an app or script failure, so the classes are a
+# contract: do not rename one without changing applab AppPipeline/Capture as well. The classes this
+# script writes are hub-unreachable, version-check, download-timeout, capture-init, capture-stop,
+# build, import, hub-signin, push, xstudio-crash and file-timeout. A call without a class (every
+# per-app BuildTurboImage.ps1 install check) logs no FailureClass line, which the pipeline reads as
+# a failure in the app's own capture steps.
+Function CheckForError($ErrMessage, $ExpectedValue, $ResultValue, $ShouldTerminate, $FailureClass) {
   If ($ResultValue -eq $ExpectedValue) {
     WriteLog "Success: $ErrMessage"
     WriteLog "Success: Expected ($ExpectedValue) = Result ($ResultValue) $NewLine"
@@ -644,6 +675,7 @@ Function CheckForError($ErrMessage, $ExpectedValue, $ResultValue, $ShouldTermina
     If ($ShouldTerminate) {
       WriteLog "Error: $ErrMessage"
       WriteLog "Error: Expected ($ExpectedValue) != Result ($ResultValue)"
+      If ($FailureClass) { WriteLog "FailureClass=$FailureClass" }
       WriteLog "BuildResult=Fail"
       Exit $ResultValue
     }
