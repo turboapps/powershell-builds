@@ -1,0 +1,3 @@
+# The version check runs turbo/headless-extractor, which needs the Turbo client: a capture
+# VM runs it (applab AppPipeline reads this key; "hosted" would run it on GitHub-hosted Windows).
+version_check: vm

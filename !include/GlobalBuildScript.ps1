@@ -92,6 +92,18 @@ $FinalXapplPath = "$TurboCaptureDir\FinalCapture.xappl"  #  XAPPL with any modif
 ## Functions ##
 ###############
 
+# Stop-Build - the one place a build ends in failure. Logs the message, the FailureClass line
+# (see CheckForError for the class contract) and the BuildResult line, then exits. Every helper
+# that used to write those three lines itself calls this instead, so the lines cannot drift.
+# -Result is "failed" for the version-check sites: the applab discover job keys a failed hosted
+# check on that exact spelling and queues the app for the capture VM.
+Function Stop-Build([string]$FailureClass, [string]$Message, [int]$ExitCode = 1, [string]$Result = 'Fail') {
+    if ($Message) { WriteLog "Error: $Message" }
+    if ($FailureClass) { WriteLog "FailureClass=$FailureClass" }
+    WriteLog "BuildResult=$Result"
+    Exit $ExitCode
+}
+
 # Get current Hub revisions of application
 Function GetHubRevisions($HubOrg,$URL) {
     if (!$URL) {
@@ -108,18 +120,56 @@ Function GetHubRevisions($HubOrg,$URL) {
     # return $null and let the caller decide. Only that request is mapped -- a failure to sign
     # in is a bad hub URL or credential and must still fail loudly. Any other status (401, 5xx,
     # network) is rethrown so real outages are never mistaken for a new repo.
-    $response = Get-TurboHubRevisions -Server $URL -Credential $APIKey -Owner $repoOwner -Name $repoName
+    try {
+        $response = Get-TurboHubRevisions -Server $URL -Credential $APIKey -Owner $repoOwner -Name $repoName
+    } catch {
+        # Not a 404 (that returns $null above): the hub is down, unreachable, or refused the
+        # credential. Say so with a class, so the caller can tell an outage from an app bug;
+        # before this the exception ended the script with no BuildResult line at all.
+        Stop-Build hub-unreachable "could not read the $HubOrg revisions from $URL`: $($_.Exception.Message)" -Result failed
+    }
     if ($null -eq $response) {
         WriteLog "Repo $HubOrg does not exist on $URL. Treating as a first build."
     }
     Return $response
 }
 
-# Get Current Hub Version of application
+# The hubs a version check also consults, besides the one it was given. The pipeline has
+# two: applab (the staging hub captures push to) and turbo.net (the public hub releases go
+# to). A capture is only worth running when the vendor version beats the highest version
+# on EITHER hub: an app captured on applab but not yet published must not be captured
+# again every night, and one published but missing from applab (cleaned up, or never
+# staged there) must not be captured again from scratch. Each hub is an env pair with its
+# own credential, TURBO_HUB_SERVER / TURBO_HUB_API_KEY and APPLAB_HUB_SERVER /
+# APPLAB_HUB_API_KEY, which applab's App Captures sets on every check and capture step.
+# The pair that is the primary (-URL / $PushURL) is skipped, so this is a no-op with one
+# hub, and a pair whose URL is set but whose key is not is skipped with a note.
+Function Get-OtherHubs($PrimaryURL) {
+    $Primary = "$PrimaryURL".Trim().TrimEnd('/')
+    $Others = @()
+    foreach ($Pair in @(@('TURBO_HUB_SERVER', 'TURBO_HUB_API_KEY'), @('APPLAB_HUB_SERVER', 'APPLAB_HUB_API_KEY'))) {
+        $HubURL = [Environment]::GetEnvironmentVariable($Pair[0])
+        if ([string]::IsNullOrWhiteSpace($HubURL)) { continue }
+        $HubURL = $HubURL.Trim().TrimEnd('/')
+        if ($HubURL -ieq $Primary) { continue }
+        $HubKey = [Environment]::GetEnvironmentVariable($Pair[1])
+        if ([string]::IsNullOrWhiteSpace($HubKey)) {
+            WriteLog "Not checking $HubURL for the current version: $($Pair[0]) is set but $($Pair[1]) is not"
+            continue
+        }
+        $Others += @{ URL = $HubURL; Credential = $HubKey }
+    }
+    return ,$Others
+}
+
+# The highest version tag of $HubOrg on one hub, or 0.0 when the repo is not there.
+# GetCurrentHubVersion's per-hub step. $Credential is that hub's key: GetHubRevisions
+# reads $APIKey from the calling scope, so it is set here for the call.
 # -IgnoreAliasTags skips single-part tags (eg a "2022" year alias pushed next to the real
 # version). Such a tag sorts as 2022.0 and outranks every real version, so without the
 # switch the version check skips every build once an alias has been published.
-Function GetCurrentHubVersion($HubOrg,$URL,[switch]$IgnoreAliasTags) {
+Function Get-HubVersionOn($HubOrg, $URL, $Credential, [switch]$IgnoreAliasTags) {
+    $APIKey = $Credential
     $response = GetHubRevisions $HubOrg $URL
 
     # Repo not on the hub yet (first build): report 0.0 rather than an empty string.
@@ -129,7 +179,7 @@ Function GetCurrentHubVersion($HubOrg,$URL,[switch]$IgnoreAliasTags) {
     # a version and loses that comparison to every real version, so the existing
     # comparison logic handles this case unchanged.
     if ($null -eq $response) {
-        WriteLog "HubVersion=0.0 (nothing published for $HubOrg yet)"
+        WriteLog "Current $HubOrg version on ${URL}: 0.0 (nothing published there yet)"
         Return '0.0'
     }
 
@@ -138,7 +188,7 @@ Function GetCurrentHubVersion($HubOrg,$URL,[switch]$IgnoreAliasTags) {
         $Tags = $Tags | Where-Object { $_ -match '\.' }
         # Only alias tags published (no dotted version yet) - build rather than abort
         if (-not $Tags) {
-            WriteLog "HubVersion=0.0 (no version tags for $HubOrg, only aliases)"
+            WriteLog "Current $HubOrg version on ${URL}: 0.0 (no version tags, only aliases)"
             Return '0.0'
         }
     }
@@ -160,9 +210,32 @@ Function GetCurrentHubVersion($HubOrg,$URL,[switch]$IgnoreAliasTags) {
         $LatestHubVer = $Tags | Select-Object -First 1
     }
     $LatestHubVer = RemoveTrailingZeros $LatestHubVer
-    WriteLog "HubVersion=$LatestHubVer"
-    
+    WriteLog "Current $HubOrg version on ${URL}: $LatestHubVer"
     return $LatestHubVer
+}
+
+# Get Current Hub Version of application: the highest version on the hub given (or
+# $PushURL) and on every other hub Get-OtherHubs finds. One "HubVersion=" line at the
+# end, as before, for the callers and logs that read it.
+Function GetCurrentHubVersion($HubOrg,$URL,[switch]$IgnoreAliasTags) {
+    if (!$URL) {
+        $URL = $PushURL
+    }
+    $Best = Get-HubVersionOn $HubOrg $URL $APIKey -IgnoreAliasTags:$IgnoreAliasTags
+    foreach ($Hub in (Get-OtherHubs $URL)) {
+        $Other = Get-HubVersionOn $HubOrg $Hub.URL $Hub.Credential -IgnoreAliasTags:$IgnoreAliasTags
+        $Cmp = Compare-VersionStrings $Other $Best
+        # Take the other hub's version when it is higher, or when it is a dotted version
+        # and the best so far is not one (a repo whose only tag is an alias such as
+        # "latest", which the no-switch path returns as-is).
+        if (($null -ne $Cmp -and $Cmp -gt 0) -or
+            ($null -eq $Cmp -and $null -ne (Compare-VersionStrings $Other $Other) -and
+             $null -eq (Compare-VersionStrings $Best $Best))) {
+            $Best = $Other
+        }
+    }
+    WriteLog "HubVersion=$Best"
+    return $Best
 }
 
 # Get the current Hub hash of the application
@@ -194,7 +267,16 @@ Function CheckHubVersion() {
          If (Test-Path -Path $VersionScriptPath) {
              . $VersionScriptPath  # Include the script that compares the Hub version to the latest web version
              WriteLog "VersionCheck script found.  Comparing Hub version to Web version."
-             RunVersionCheck
+             # A throw inside the check (a vendor page returning 503, a hub call failing in a way
+             # GetHubRevisions does not catch, a parse error in the app's VersionCheck.ps1) ended
+             # the script with no BuildResult line, which the applab pipeline could only read as
+             # no-build-result. Stop-Build's Exit is not an exception, so the Skipped / failed
+             # exits inside the check pass through this untouched.
+             try {
+                 RunVersionCheck
+             } catch {
+                 Stop-Build version-check "version check threw: $($_.Exception.Message)" -Result failed
+             }
          } else {
              WriteLog "No VersionCheck script. Proceeding to download installer."
          }
@@ -208,11 +290,55 @@ Function DownloadInstaller($DownloadLink,$DownloadPath, $InstallerName) {
     if (Test-Path -Path $DownloadPath\$InstallerName -PathType Leaf) {
         WriteLog "File already downloaded: $DownloadPath\$InstallerName"
     } else {
-        WriteLog "Downloading latest installer to $DownloadPath\$InstallerName"
+        $target = "$DownloadPath\$InstallerName"
+        WriteLog "Downloading latest installer to $target"
         WriteLog "DownloadUrl=$DownloadLink"
-        wget $DownloadLink -O $DownloadPath\$InstallerName
-        Wait-ForFileExistence $DownloadPath\$InstallerName -Iterations 3600 -SleepTime 1  # Exit if file doesn't exist after 60 minutes
-        $hash = (Get-FileHash "$DownloadPath\$InstallerName" -Algorithm SHA256).Hash
+        # Bounded and visible. `wget` here is PowerShell's alias for Invoke-WebRequest, which
+        # has no overall timeout: a vendor server that stalls mid-file held the job until the
+        # Actions timeout with nothing in the log. The download runs in a job while this loop
+        # logs the bytes on disk every 30 s and gives up at the deadline (60 min, or
+        # DOWNLOAD_TIMEOUT_MINUTES), removing the partial file so a re-run starts clean.
+        $timeoutMinutes = 60.0
+        if ($env:DOWNLOAD_TIMEOUT_MINUTES -match '^\d+(\.\d+)?$') { $timeoutMinutes = [double]$env:DOWNLOAD_TIMEOUT_MINUTES }
+        $job = Start-Job -ScriptBlock {
+            param($Uri, $OutFile)
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
+        } -ArgumentList $DownloadLink, $target
+        $started  = Get-Date
+        $deadline = $started.AddMinutes($timeoutMinutes)
+        $lastReport = $started
+        $lastSize = -1
+        while ($job.State -eq 'Running' -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+            if (((Get-Date) - $lastReport).TotalSeconds -ge 30) {
+                $lastReport = Get-Date
+                $size = 0
+                if (Test-Path $target) { $size = (Get-Item $target).Length }
+                $elapsed = [math]::Round(((Get-Date) - $started).TotalMinutes, 1)
+                $stalled = if ($size -eq $lastSize) { ' (no new bytes in the last 30 s)' } else { '' }
+                WriteLog ("Downloading: {0:N1} MB after {1} min{2}" -f ($size / 1MB), $elapsed, $stalled)
+                $lastSize = $size
+            }
+        }
+        if ($job.State -eq 'Running') {
+            Stop-Job $job; Remove-Job $job -Force
+            Remove-Item $target -Force -ErrorAction SilentlyContinue
+            Stop-Build download-timeout "Download of $DownloadLink did not finish in $timeoutMinutes minutes"
+        }
+        $jobOutput = @(Receive-Job $job 2>&1)
+        $jobFailed = ($job.State -eq 'Failed')
+        $jobError  = ($jobOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | Select-Object -First 1)
+        Remove-Job $job -Force
+        $size = 0
+        if (Test-Path $target) { $size = (Get-Item $target).Length }
+        if ($jobFailed -or $jobError -or $size -eq 0) {
+            Remove-Item $target -Force -ErrorAction SilentlyContinue
+            $why = if ($jobError) { "$($jobError.Exception.Message)" } elseif ($jobFailed) { 'the download job failed' } else { 'the server sent an empty file' }
+            Stop-Build download-failed "Download of $DownloadLink failed: $why"
+        }
+        WriteLog ("Downloaded {0:N1} MB in {1} min" -f ($size / 1MB), [math]::Round(((Get-Date) - $started).TotalMinutes, 1))
+        $hash = (Get-FileHash $target -Algorithm SHA256).Hash
         WriteLog "DownloadHash=sha256:$($hash.ToLower())"
     }
     Return "$DownloadPath\$InstallerName"
@@ -234,24 +360,25 @@ Function CheckRunningProcess($processName) {
 Function StartTurboCapture() {
     WriteLog "Starting Turbo Capture."
     $ProcessExitCode = RunProcess "cmd.exe" "/C `"$XStudio`" /capture start /destination $TurboCaptureDir" $False
-    WriteLog "Waiting for Turbo Capture to start..."
-    Start-Sleep -Seconds 10
-    # run xstudio /capture query until it returns a 0 meaning the capture is fully initialized.
+    # `xstudio /capture query` exits 0 once the capture is fully initialized. Poll it
+    # every 3 s for up to 2 min rather than sleeping a fixed 10 s and then trying five
+    # times 2 s apart: a capture that is ready in 4 s no longer waits 10, and one that
+    # needs 40 s on a slow VM is no longer failed at 20.
+    WriteLog "Waiting for Turbo Capture to initialize..."
+    $started  = Get-Date
+    $deadline = $started.AddSeconds(120)
+    $captureStarted = 1  # non-zero until the query says ready
     $attempts = 0
-    $maxAttempts = 5
-    $captureStarted = 1  # Initialize to a non-zero value to enter the loop
-
     Do {
-        WriteLog "Waiting for Turbo Capture to initialize (Attempt $($attempts + 1)/$maxAttempts)..."
-        $captureStarted = RunProcess "cmd.exe" "/C `"$XStudio`" /capture query" $True
-        Start-Sleep -Seconds 2
+        Start-Sleep -Seconds 3
         $attempts++
-    } While ($captureStarted -ne 0 -and $attempts -lt $maxAttempts)
+        $captureStarted = RunProcess "cmd.exe" "/C `"$XStudio`" /capture query" $True
+    } While ($captureStarted -ne 0 -and (Get-Date) -lt $deadline)
 
     if ($captureStarted -ne 0) {
-        WriteLog "Failed to initialize Turbo Capture after $maxAttempts attempts."
-        exit 1  # Exit with a failure code
+        Stop-Build capture-init "Turbo Capture did not initialize within 120 s ($attempts queries)"
     }
+    WriteLog ("Turbo Capture initialized after {0} s" -f [int]((Get-Date) - $started).TotalSeconds)
 
 }
 
@@ -347,20 +474,14 @@ Function GetTurboNetHubVersion($HubOrg) {
 function Compare-Versions($Version1, $Version2) {
     WriteLog "Comparing Current Turbo Hub version to Latest available version."
     If ($Version1 -eq $null -or $Version1 -eq ".0" -or $Version1 -eq "") {
-         WriteLog "Failed to get Hub Version. Exiting."
-         WriteLog "BuildResult=failed"
-         Exit 1
+         Stop-Build version-check "Failed to get Hub Version. Exiting." -Result failed
     }
     If ($Version2 -eq $null -or $Version2 -eq ".0" -or $Version2 -eq "") {
-         WriteLog "Failed to get Web Version. Exiting."
-         WriteLog "BuildResult=failed"
-         Exit 1
+         Stop-Build version-check "Failed to get Web Version. Exiting." -Result failed
     } 
     $Comparison = Compare-VersionStrings $Version1 $Version2
     If ($null -eq $Comparison) {
-         WriteLog "Could not compare Hub version '$Version1' to Web version '$Version2': both must be dotted numbers. Exiting."
-         WriteLog "BuildResult=failed"
-         Exit 1
+         Stop-Build version-check "Could not compare Hub version '$Version1' to Web version '$Version2': both must be dotted numbers. Exiting." -Result failed
     }
     If ($Comparison -lt 0) {
          WriteLog "A newer version is available."
@@ -440,12 +561,19 @@ Function StopTurboCapture() {
     $ProcessExitCode = RunProcess $XStudio "/capture stop" $True
     CheckForError "Checking process exit code:" 0 $ProcessExitCode  # Fail on turbo capture failure
     WriteLog "Waiting for .xappl file to be created..."
-    Wait-ForFileExistence $XapplPath -Iterations 7200 -SleepTime 1  # Exit if file doesn't exist after 120 minutes
+    Wait-ForFileExistence $XapplPath -Iterations 7200 -SleepTime 1 -FailureClass capture-stop  # Fail if the file does not exist after 120 minutes
+    # XStudio keeps running while it writes the capture out. Poll until it is gone, but not
+    # forever: a wedged XStudio held the job to the Actions timeout with nothing in the log.
     WriteLog "Waiting for Turbo Capture to finalize..."
-    DO {         
-        $XStudioRunning = CheckRunningProcess "xstudio"
-        Start-Sleep -Seconds 10
-        } While ($XStudioRunning -ne 0)
+    $started  = Get-Date
+    $deadline = $started.AddMinutes(30)
+    while ((CheckRunningProcess "xstudio") -ne 0) {
+        if ((Get-Date) -ge $deadline) {
+            Stop-Build capture-stop "XStudio was still running 30 min after /capture stop"
+        }
+        Start-Sleep -Seconds 5
+    }
+    WriteLog ("Turbo Capture finalized after {0} s" -f [int]((Get-Date) - $started).TotalSeconds)
 }
 
 # Returns the XAPPL node reached by following $Names (Directory/Key "name" attributes, matched
@@ -516,22 +644,62 @@ Function BuildTurboSvmImage() {
 
     WriteLog "Building Turbo SVM Image."
     $ProcessExitCode = RunProcess $XStudio "$FinalXapplPath /o $SVM /l `"$TurboLicense`"" $True
-    CheckForError "Checking process exit code:" 0 $ProcessExitCode $True # Fail on turbo capture failure
+    CheckForError "Checking process exit code:" 0 $ProcessExitCode $True build # Fail on the svm build
     WriteLog "Waiting for .svm file to be created..."
-    Wait-ForFileExistence $SVM -Iterations 3600 -SleepTime 1   # Exit if file doesn't exist after 60 minutes
+    Wait-ForFileExistence $SVM -Iterations 3600 -SleepTime 1 -FailureClass build  # Fail if the file does not exist after 60 minutes
     WriteLog "BuildResult=Success"
         
 }
 
+# Returns a description of each XStudio crash during this capture job, or nothing.
+# A capture whose XStudio crashed cannot be trusted even when the build reported
+# success (a crash in "/capture stop" only warns, and a crashed child does not show
+# in the launcher's exit code), so PushImage refuses to import or push it.
+# The applab App Captures workflow sets XSTUDIO_DUMP_DIR (WER LocalDumps folder for
+# XStudio.exe) and XSTUDIO_EVIDENCE_SINCE (job start, ISO 8601). Without them (a
+# manual run) the check is skipped.
+Function Get-XStudioCrashBeforePush() {
+    if (-not $env:XSTUDIO_EVIDENCE_SINCE) { return @() }
+    try {
+        $since = [datetime]::Parse($env:XSTUDIO_EVIDENCE_SINCE, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime()
+    } catch {
+        WriteLog "XStudio crash check skipped: XSTUDIO_EVIDENCE_SINCE '$env:XSTUDIO_EVIDENCE_SINCE' is not a date."
+        return @()
+    }
+    # WER may still be writing the dump of a crash in the last moments.
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Process WerFault, WerFaultSecure -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 2
+    }
+    $found = @()
+    $dumpDirs = @($env:XSTUDIO_DUMP_DIR, (Join-Path $env:LOCALAPPDATA 'CrashDumps')) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+    foreach ($dir in $dumpDirs) {
+        Get-ChildItem -LiteralPath $dir -Filter 'XStudio*.dmp' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -ge $since } |
+            ForEach-Object { $found += "dump $($_.FullName)" }
+    }
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1026; StartTime = $since } -ErrorAction SilentlyContinue |
+        Where-Object { ($_.Id -eq 1000 -and $_.Message -match 'Faulting application name:\s*XStudio\.exe') -or
+                       ($_.Id -eq 1026 -and $_.Message -match 'Application:\s*XStudio\.exe') } |
+        ForEach-Object { $found += "event $($_.Id) at $($_.TimeCreated.ToString('o')) ($($_.ProviderName))" }
+    return $found
+}
+
 # Imports the image, and pushes to the Turbo Hub
 Function PushImage($PushVersion) {
+    $xstudioCrash = @(Get-XStudioCrashBeforePush)
+    if ($xstudioCrash.Count -gt 0) {
+        $xstudioCrash | ForEach-Object { WriteLog "XStudio crash: $_" }
+        Stop-Build xstudio-crash "XStudio crashed during this capture. The image cannot be trusted; not importing or pushing it."
+    }
     WriteLog "Import parameter = $Import"
     If ($Import -eq $true) {
         WriteLog "Importing image: $HubOrg`:$PushVersion"
         WriteLog "Push URL parameter = $PushURL"
         WriteLog "ApiKey parameter = $(if ($ApiKey) { '(set)' } else { '(not set)' })"
         $ProcessExitCode = RunProcess $Turbo "import svm $SVM --overwrite --name=$HubOrg`:$PushVersion" $True
-        CheckForError "Checking process exit code:" 0 $ProcessExitCode $True # Fail on turbo import failure
+        CheckForError "Checking process exit code:" 0 $ProcessExitCode $True import # Fail on turbo import failure
        # $ProcessExitCode = RunProcess $Turbo "check $HubOrg" $True
        # CheckForError "Checking process exit code:" 0 $ProcessExitCode $True # Fail on turbo check failure
 
@@ -539,10 +707,10 @@ Function PushImage($PushVersion) {
             WriteLog "Pushing image to Turbo Server: $PushURL"
             # Not through RunProcess, which logs the command line - and the credential with it.
             if (-not (Connect-TurboServer -Server $PushURL -Credential $ApiKey -Turbo $Turbo)) {
-                CheckForError "Signing in to $PushURL" 0 1 $True # Fail on turbo config/login failure
+                CheckForError "Signing in to $PushURL" 0 1 $True hub-signin # Fail on turbo config/login failure
             }
             $ProcessExitCode = RunProcess $Turbo "push $HubOrg`:$PushVersion $HubOrg`:$PushVersion" $True
-            CheckForError "Checking process exit code:" 0 $ProcessExitCode $True # Fail on turbo login failure
+            CheckForError "Checking process exit code:" 0 $ProcessExitCode $True push # Fail on turbo push failure
             WriteLog "PushResult=Success"
         }
     } else {
@@ -551,12 +719,16 @@ Function PushImage($PushVersion) {
 }
 
 
-# Wait for the provided file to exist and exit if not created in a certain time interval
+# Wait for the provided file to exist; fail the build if it is not there after Iterations * SleepTime
+# seconds. FailureClass names what the file stands for (download-timeout, capture-stop, build; an
+# app script's own wait gets file-timeout). Before 2026-12 a timeout here exited with code 0 and no
+# BuildResult line, so a 60 minute download that never arrived left the job looking green.
 function Wait-ForFileExistence {
   param (
     [string]$FileExPath,
     [int]$Iterations,
-    [int]$SleepTime
+    [int]$SleepTime,
+    [string]$FailureClass = 'file-timeout'
   )
   for ($i = 0; $i -lt $Iterations; $i++) {
     if (Test-Path $FileExPath) {
@@ -565,8 +737,7 @@ function Wait-ForFileExistence {
     }
     Start-Sleep -Seconds $SleepTime
   }
-  WriteLog "File does not exist after $Iterations iterations: $FileExPath - Exiting."
-  Exit
+  Stop-Build $FailureClass "file does not exist after $Iterations iterations: $FileExPath - Exiting."
 }
 
 # RunProcess - start process
@@ -593,7 +764,16 @@ Function RunProcess([String]$EXEPath,[String]$arguments,[Bool]$ShouldWait) {
 # CheckForError - prints message, result, and expected value.
 # Continues script if result = expected value OR $ShouldTerminate = false.
 # Stops script with error if result != expected value AND $ShouldTerminate = true.
-Function CheckForError($ErrMessage, $ExpectedValue, $ResultValue, $ShouldTerminate) {
+#
+# FailureClass (optional, fifth argument) names the kind of failure on a terminating error, logged
+# as a "FailureClass=<class>" line just before "BuildResult=Fail". The applab capture pipeline reads
+# that line to tell an infrastructure fault from an app or script failure, so the classes are a
+# contract: do not rename one without changing applab AppPipeline/Capture as well. The classes this
+# script writes are hub-unreachable, version-check, download-timeout, download-failed, capture-init,
+# capture-stop, build, import, hub-signin, push, xstudio-crash and file-timeout. A call without a class (every
+# per-app BuildTurboImage.ps1 install check) logs no FailureClass line, which the pipeline reads as
+# a failure in the app's own capture steps.
+Function CheckForError($ErrMessage, $ExpectedValue, $ResultValue, $ShouldTerminate, $FailureClass) {
   If ($ResultValue -eq $ExpectedValue) {
     WriteLog "Success: $ErrMessage"
     WriteLog "Success: Expected ($ExpectedValue) = Result ($ResultValue) $NewLine"
@@ -601,9 +781,7 @@ Function CheckForError($ErrMessage, $ExpectedValue, $ResultValue, $ShouldTermina
   Else {
     If ($ShouldTerminate) {
       WriteLog "Error: $ErrMessage"
-      WriteLog "Error: Expected ($ExpectedValue) != Result ($ResultValue)"
-      WriteLog "BuildResult=Fail"
-      Exit $ResultValue
+      Stop-Build $FailureClass "Expected ($ExpectedValue) != Result ($ResultValue)" -ExitCode $ResultValue
     }
     Else {
       WriteLog "Warning: $ErrMessage"
