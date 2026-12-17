@@ -115,11 +115,42 @@ Function GetHubRevisions($HubOrg,$URL) {
     Return $response
 }
 
-# Get Current Hub Version of application
+# The hubs a version check also consults, besides the one it was given. The pipeline has
+# two: applab (the staging hub captures push to) and turbo.net (the public hub releases go
+# to). A capture is only worth running when the vendor version beats the highest version
+# on EITHER hub: an app captured on applab but not yet published must not be captured
+# again every night, and one published but missing from applab (cleaned up, or never
+# staged there) must not be captured again from scratch. Each hub is an env pair with its
+# own credential, TURBO_HUB_SERVER / TURBO_HUB_API_KEY and APPLAB_HUB_SERVER /
+# APPLAB_HUB_API_KEY, which applab's App Captures sets on every check and capture step.
+# The pair that is the primary (-URL / $PushURL) is skipped, so this is a no-op with one
+# hub, and a pair whose URL is set but whose key is not is skipped with a note.
+Function Get-OtherHubs($PrimaryURL) {
+    $Primary = "$PrimaryURL".Trim().TrimEnd('/')
+    $Others = @()
+    foreach ($Pair in @(@('TURBO_HUB_SERVER', 'TURBO_HUB_API_KEY'), @('APPLAB_HUB_SERVER', 'APPLAB_HUB_API_KEY'))) {
+        $HubURL = [Environment]::GetEnvironmentVariable($Pair[0])
+        if ([string]::IsNullOrWhiteSpace($HubURL)) { continue }
+        $HubURL = $HubURL.Trim().TrimEnd('/')
+        if ($HubURL -ieq $Primary) { continue }
+        $HubKey = [Environment]::GetEnvironmentVariable($Pair[1])
+        if ([string]::IsNullOrWhiteSpace($HubKey)) {
+            WriteLog "Not checking $HubURL for the current version: $($Pair[0]) is set but $($Pair[1]) is not"
+            continue
+        }
+        $Others += @{ URL = $HubURL; Credential = $HubKey }
+    }
+    return ,$Others
+}
+
+# The highest version tag of $HubOrg on one hub, or 0.0 when the repo is not there.
+# GetCurrentHubVersion's per-hub step. $Credential is that hub's key: GetHubRevisions
+# reads $APIKey from the calling scope, so it is set here for the call.
 # -IgnoreAliasTags skips single-part tags (eg a "2022" year alias pushed next to the real
 # version). Such a tag sorts as 2022.0 and outranks every real version, so without the
 # switch the version check skips every build once an alias has been published.
-Function GetCurrentHubVersion($HubOrg,$URL,[switch]$IgnoreAliasTags) {
+Function Get-HubVersionOn($HubOrg, $URL, $Credential, [switch]$IgnoreAliasTags) {
+    $APIKey = $Credential
     $response = GetHubRevisions $HubOrg $URL
 
     # Repo not on the hub yet (first build): report 0.0 rather than an empty string.
@@ -129,7 +160,7 @@ Function GetCurrentHubVersion($HubOrg,$URL,[switch]$IgnoreAliasTags) {
     # a version and loses that comparison to every real version, so the existing
     # comparison logic handles this case unchanged.
     if ($null -eq $response) {
-        WriteLog "HubVersion=0.0 (nothing published for $HubOrg yet)"
+        WriteLog "Current $HubOrg version on ${URL}: 0.0 (nothing published there yet)"
         Return '0.0'
     }
 
@@ -138,7 +169,7 @@ Function GetCurrentHubVersion($HubOrg,$URL,[switch]$IgnoreAliasTags) {
         $Tags = $Tags | Where-Object { $_ -match '\.' }
         # Only alias tags published (no dotted version yet) - build rather than abort
         if (-not $Tags) {
-            WriteLog "HubVersion=0.0 (no version tags for $HubOrg, only aliases)"
+            WriteLog "Current $HubOrg version on ${URL}: 0.0 (no version tags, only aliases)"
             Return '0.0'
         }
     }
@@ -160,9 +191,32 @@ Function GetCurrentHubVersion($HubOrg,$URL,[switch]$IgnoreAliasTags) {
         $LatestHubVer = $Tags | Select-Object -First 1
     }
     $LatestHubVer = RemoveTrailingZeros $LatestHubVer
-    WriteLog "HubVersion=$LatestHubVer"
-    
+    WriteLog "Current $HubOrg version on ${URL}: $LatestHubVer"
     return $LatestHubVer
+}
+
+# Get Current Hub Version of application: the highest version on the hub given (or
+# $PushURL) and on every other hub Get-OtherHubs finds. One "HubVersion=" line at the
+# end, as before, for the callers and logs that read it.
+Function GetCurrentHubVersion($HubOrg,$URL,[switch]$IgnoreAliasTags) {
+    if (!$URL) {
+        $URL = $PushURL
+    }
+    $Best = Get-HubVersionOn $HubOrg $URL $APIKey -IgnoreAliasTags:$IgnoreAliasTags
+    foreach ($Hub in (Get-OtherHubs $URL)) {
+        $Other = Get-HubVersionOn $HubOrg $Hub.URL $Hub.Credential -IgnoreAliasTags:$IgnoreAliasTags
+        $Cmp = Compare-VersionStrings $Other $Best
+        # Take the other hub's version when it is higher, or when it is a dotted version
+        # and the best so far is not one (a repo whose only tag is an alias such as
+        # "latest", which the no-switch path returns as-is).
+        if (($null -ne $Cmp -and $Cmp -gt 0) -or
+            ($null -eq $Cmp -and $null -ne (Compare-VersionStrings $Other $Other) -and
+             $null -eq (Compare-VersionStrings $Best $Best))) {
+            $Best = $Other
+        }
+    }
+    WriteLog "HubVersion=$Best"
+    return $Best
 }
 
 # Get the current Hub hash of the application
