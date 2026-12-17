@@ -1,0 +1,8 @@
+# Optional applab routing metadata (read by applab AppPipeline/Shared/Read-AppMetadata.ps1).
+# version_check: hosted | vm
+#   hosted (default when the key is absent and the script only reads web pages): the nightly
+#          discover job runs VersionCheck.ps1 on GitHub-hosted Windows, no capture VM is used
+#          when the Hub is current.
+#   vm:    the check needs the Turbo client or a GUI (turbo/headless-extractor, an installer
+#          download): the app is queued and the capture VM runs the check.
+# Other keys: os, labels, concurrency_group, gpu, disable (see the applab repo).
