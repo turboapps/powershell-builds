@@ -267,7 +267,16 @@ Function CheckHubVersion() {
          If (Test-Path -Path $VersionScriptPath) {
              . $VersionScriptPath  # Include the script that compares the Hub version to the latest web version
              WriteLog "VersionCheck script found.  Comparing Hub version to Web version."
-             RunVersionCheck
+             # A throw inside the check (a vendor page returning 503, a hub call failing in a way
+             # GetHubRevisions does not catch, a parse error in the app's VersionCheck.ps1) ended
+             # the script with no BuildResult line, which the applab pipeline could only read as
+             # no-build-result. Stop-Build's Exit is not an exception, so the Skipped / failed
+             # exits inside the check pass through this untouched.
+             try {
+                 RunVersionCheck
+             } catch {
+                 Stop-Build version-check "version check threw: $($_.Exception.Message)" -Result failed
+             }
          } else {
              WriteLog "No VersionCheck script. Proceeding to download installer."
          }
