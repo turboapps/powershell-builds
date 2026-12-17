@@ -48,7 +48,11 @@ def get_credentials(path):
     with open(path, "r") as file:
         lines = file.readlines()
         for line in lines:
-            key, value = line.strip().split(",")
+            line = line.strip()
+            if not line:
+                continue
+            # Split once: a password that contains a comma is otherwise a crash.
+            key, value = line.split(",", 1)
             credentials[key] = value
 
     return credentials
